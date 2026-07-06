@@ -1,0 +1,14 @@
+src/
+tests/
+examples/
+docs/
+scripts/fix-esm-extensions.js
+tsconfig*.json
+jest.config.js
+.eslintrc*
+.github/
+Dockerfile*
+docker-compose*.yml
+*.tsbuildinfo
+coverage/
+node_modules/

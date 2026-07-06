@@ -1,0 +1,353 @@
+smart-rate-limiter
+Complete Technical & Implementation Guide
+npm install smart-rate-limiter
+
+
+1. What Is It — And What Problem Does It Solve
+smart-rate-limiter is an application-level proxy middleware for Node.js that sits in front of your API routes and enforces intelligent rate limiting, request deduplication via semantic caching, and usage analytics — all from a single npm package with zero mandatory infrastructure.
+
+
+The Problem Today
+Every API that serves external users needs rate limiting. But current solutions are painful:
+Simple Redis-based limiters count requests blindly — they don't understand request cost, user tier, or semantic similarity
+Cloud solutions (Datadog, AWS WAF) are expensive, proprietary, and require infrastructure teams to configure
+Semantic caching (serving cached responses to near-identical queries) doesn't exist as open-source middleware
+Setting up rate limiting typically requires Redis expertise, custom middleware code, and separate analytics tooling
+
+
+2. Full Architecture — Three Database Roles
+The system uses three databases, each chosen for a specific access pattern. No single database can replace the others — they serve fundamentally different purposes.
+
+
+Request Lifecycle — Step by Step
+Request arrives at your Express/Fastify app
+Middleware intercepts before your route handler runs
+SQLite lookup: which rule applies to this user + route? (microseconds — cached in RAM after first read)
+Redis atomic check: does this user have tokens remaining? Lua script decrements atomically
+If route has semanticCache enabled: embed the request body → search Qdrant → similarity above threshold? Return cache hit, skip real handler
+If all checks pass: call next() — your actual route handler runs
+Response intercepted on the way out: store embedding + response in Qdrant for future cache hits
+X-RateLimit-Remaining, X-RateLimit-Limit, Retry-After, X-Cache-Hit headers attached to response
+
+
+3. Topics You Learn — By Subject
+This project spans five engineering disciplines. Every concept listed below maps directly to interview questions at product companies and funded startups.
+
+3.1 System Design
+
+3.2 Backend Engineering (Node.js)
+
+3.3 Databases & Storage
+
+3.4 Algorithms & Data Structures
+
+4. npm Package — How It's Built & Published
+
+4.1 Folder Structure
+smart-rate-limiter/
+├── src/
+│   ├── index.ts              ← main export (rateLimiter function)
+│   ├── middleware/
+│   │   ├── rateLimiter.ts    ← core middleware logic
+│   │   └── interceptor.ts    ← response interception for cache store
+│   ├── algorithms/
+│   │   ├── tokenBucket.ts    ← token bucket algorithm
+│   │   ├── slidingWindow.ts  ← sliding window algorithm
+│   │   └── fixedWindow.ts    ← fixed window algorithm
+│   ├── storage/
+│   │   ├── sqlite.ts         ← SQLite config + analytics store
+│   │   ├── redis.ts          ← Redis client + Lua scripts
+│   │   └── qdrant.ts         ← vector DB client + search
+│   ├── semantic/
+│   │   ├── embedder.ts       ← text → vector embedding
+│   │   └── cache.ts          ← semantic cache lookup + store
+│   ├── config/
+│   │   └── defaults.ts       ← default config values
+│   └── types.ts              ← TypeScript interfaces
+├── dist/                     ← compiled JS + .d.ts (git-ignored)
+├── scripts/
+│   └── lua/
+│       └── atomicCheck.lua   ← Redis Lua script
+├── tests/
+├── package.json
+├── tsconfig.json
+└── README.md
+
+4.2 package.json — The Critical Fields
+{
+  "name": "smart-rate-limiter",
+  "version": "1.0.0",
+  "main": "dist/index.js",         ← CommonJS entry point
+  "module": "dist/index.esm.js",   ← ESM entry point
+  "types": "dist/index.d.ts",      ← TypeScript declarations
+  "exports": {
+    ".": {
+      "import": "./dist/index.esm.js",
+      "require": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "scripts/lua"], ← what gets published to npm
+  "peerDependencies": {
+    "express": ">=4.0.0"           ← user provides express, not us
+  },
+  "dependencies": {
+    "better-sqlite3": "^9.0.0",    ← bundled (SQLite)
+    "ioredis": "^5.0.0",           ← bundled (Redis client)
+    "@qdrant/js-client-rest": "^1.7.0"
+  },
+  "scripts": {
+    "build": "tsc && tsc -p tsconfig.esm.json",
+    "test": "jest",
+    "prepublishOnly": "npm run build && npm test"
+  }
+}
+
+4.3 Publishing to npm — Step by Step
+Create npm account at npmjs.com and run: npm login
+Write and test your code locally
+Build: npm run build — compiles TypeScript to dist/
+Version bump: npm version patch | minor | major (auto-creates git tag)
+Publish: npm publish --access public
+Verify: npm info smart-rate-limiter
+
+4.4 GitHub Actions — Automated Publishing
+# .github/workflows/publish.yml
+name: Publish to npm
+on:
+  push:
+    tags: ['v*']          ← triggers on version tags only
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+      - run: npm ci
+      - run: npm test
+      - run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+5. Developer Experience — All Three Modes
+
+Mode 1 — Zero Config (Development / Side Projects)
+No Redis, no Qdrant, no Docker. Just install and go. Uses in-memory Map for rate limiting and SQLite for config. Perfect for local dev, personal projects, and getting started.
+
+npm install smart-rate-limiter
+
+// app.js
+import express from 'express'
+import { rateLimiter } from 'smart-rate-limiter'
+
+const app = express()
+
+app.use(rateLimiter({
+  max: 100,          // 100 requests
+  window: '1m',      // per minute
+}))
+
+app.get('/api/search', (req, res) => {
+  res.json({ results: [] })
+})
+
+// Response headers automatically set:
+// X-RateLimit-Limit: 100
+// X-RateLimit-Remaining: 99
+// X-RateLimit-Reset: 1735000060
+
+Mode 2 — Production (Multi-instance / Distributed)
+Add a Redis URL. Now rate limit state is shared across all instances of your app. Essential when you run more than one server behind a load balancer.
+
+app.use(rateLimiter({
+  max: 100,
+  window: '1m',
+  redis: process.env.REDIS_URL,   // 'redis://localhost:6379'
+
+  // Per-route cost weighting
+  routeCost: {
+    '/api/search': 5,    // costs 5 tokens (expensive endpoint)
+    '/api/health': 0,    // free (health checks don't count)
+  },
+
+  // Per-tier limits (read from SQLite)
+  tiers: {
+    free:       { max: 100,  window: '1m' },
+    pro:        { max: 1000, window: '1m' },
+    enterprise: { max: 10000, window: '1m' },
+  },
+
+  // How to identify user tier from request
+  identifyTier: (req) => req.user?.plan ?? 'free',
+})
+
+Mode 3 — Full (Semantic Cache Enabled)
+Add Qdrant for semantic deduplication. Similar queries share cache entries, saving rate limit quota and API costs. Configured per-route so you control exactly where it applies.
+
+// Start Qdrant with one Docker command:
+// docker run -p 6333:6333 qdrant/qdrant
+
+app.use(rateLimiter({
+  max: 100,
+  window: '1m',
+  redis: process.env.REDIS_URL,
+
+  semanticCache: {
+    qdrantUrl: process.env.QDRANT_URL,  // 'http://localhost:6333'
+    embeddingModel: 'minilm',            // local CPU model, no API key
+    threshold: 0.88,                     // similarity score 0-1
+    ttl: '24h',                          // cache entries expire after 24h
+    routes: ['/api/search', '/api/recommend'],  // opt-in per route
+  },
+})
+
+// Now these two requests share one cache entry:
+// GET /api/search?q=hotels+in+mumbai   → API hit, cached
+// GET /api/search?q=mumbai+hotels       → cache hit (similarity 0.92)
+//                                           rate limit NOT consumed
+
+6. The Core Algorithm — Redis Lua Script
+The most critical piece of the entire system. This Lua script runs atomically inside Redis — no other command can execute between any of its steps. This is what prevents race conditions.
+
+Why Lua? The Race Condition Problem
+
+Token Bucket Lua Script
+-- scripts/lua/tokenBucket.lua
+local key = KEYS[1]              -- 'ratelimit:user123:/api/search'
+local capacity = tonumber(ARGV[1]) -- max tokens (e.g. 100)
+local refill_rate = tonumber(ARGV[2]) -- tokens per second
+local cost = tonumber(ARGV[3])   -- tokens this request costs
+local now = tonumber(ARGV[4])    -- current timestamp (ms)
+
+-- Get current state (tokens, last_refill_time)
+local state = redis.call('HMGET', key, 'tokens', 'last_refill')
+local tokens = tonumber(state[1]) or capacity
+local last_refill = tonumber(state[2]) or now
+
+-- Calculate tokens to add based on time elapsed
+local elapsed = (now - last_refill) / 1000  -- seconds
+local new_tokens = math.min(capacity, tokens + elapsed * refill_rate)
+
+if new_tokens >= cost then
+  -- Allow: deduct cost, save state
+  new_tokens = new_tokens - cost
+  redis.call('HMSET', key, 'tokens', new_tokens, 'last_refill', now)
+  redis.call('PEXPIRE', key, math.ceil(capacity / refill_rate) * 1000)
+  return {1, math.floor(new_tokens)}  -- {allowed, remaining}
+else
+  -- Deny: save state (don't waste the refilled tokens)
+  redis.call('HMSET', key, 'tokens', new_tokens, 'last_refill', now)
+  return {0, 0}  -- {denied, 0}
+end
+
+7. Hosting — Using This in Production Environments
+Since smart-rate-limiter is middleware inside your Node.js app, it deploys wherever your app deploys. Below are the exact steps for the most common hosting environments.
+
+7.1 Railway (Recommended for Getting Started)
+Railway is the fastest path to a hosted deployment with Redis included.
+Push your Express app to GitHub
+Go to railway.app → New Project → Deploy from GitHub
+Add a Redis service: New → Database → Redis
+Railway auto-injects REDIS_URL as an environment variable
+In your app: redis: process.env.REDIS_URL — done
+For Qdrant: Add a new service → Docker image → qdrant/qdrant → expose port 6333
+
+
+7.2 AWS EC2 / DigitalOcean Droplet (VPS)
+Full control. You manage the server. Best for understanding production infra.
+# 1. SSH into your server
+ssh ubuntu@your-server-ip
+
+# 2. Install Node.js
+curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+sudo apt-get install -y nodejs
+
+# 3. Install Redis
+sudo apt install redis-server
+sudo systemctl enable redis-server
+
+# 4. Run Qdrant via Docker
+sudo apt install docker.io
+docker run -d -p 6333:6333 \
+  -v $(pwd)/qdrant_storage:/qdrant/storage \
+  qdrant/qdrant
+
+# 5. Clone and run your app
+git clone https://github.com/you/your-app
+cd your-app && npm install
+
+# 6. Set environment variables
+export REDIS_URL=redis://localhost:6379
+export QDRANT_URL=http://localhost:6333
+
+# 7. Run with PM2 (process manager, auto-restarts on crash)
+npm install -g pm2
+pm2 start app.js --name my-api
+pm2 startup   # auto-start on reboot
+
+7.3 Docker Compose (Full Stack, Self-Hosted)
+The cleanest way to ship the entire stack — your app + Redis + Qdrant — as one unit. Anyone can clone your repo and run docker compose up.
+# docker-compose.yml
+version: '3.8'
+services:
+
+  app:
+    build: .
+    ports:
+      - '3000:3000'
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - QDRANT_URL=http://qdrant:6333
+    depends_on:
+      - redis
+      - qdrant
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes  # persistence on
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - '6333:6333'
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+volumes:
+  redis_data:
+  qdrant_data:
+
+# Run everything:
+# docker compose up -d
+
+# Users of your npm package run their own Redis/Qdrant.
+# This compose file is for YOUR app that uses the package.
+
+7.4 Vercel / Netlify (Serverless — Special Considerations)
+
+# For Vercel/Netlify — use Upstash Redis (serverless Redis)
+# upstash.com → Create Database → copy REST URL
+
+app.use(rateLimiter({
+  max: 100,
+  window: '1m',
+  redis: process.env.UPSTASH_REDIS_REST_URL,
+  redisToken: process.env.UPSTASH_REDIS_REST_TOKEN,
+  // Note: semanticCache (Qdrant) not supported on serverless
+  // SQLite falls back to in-memory config automatically
+}))
+
+8. Build Plan — Week by Week
+
+
+9. Interview Talking Points
+Every concept in this project maps to a real interview question. These are the exact answers you give when asked:
+
+
+smart-rate-limiter — Built by you, used by thousands
+npm install smart-rate-limiter
