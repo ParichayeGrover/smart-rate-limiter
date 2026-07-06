@@ -1,5 +1,5 @@
 {
-  "name": "smart-rate-limiter",
+  "name": "@parichayegrover/smart-rate-limiter",
   "version": "1.0.0",
   "description": "Intelligent multi-server API rate limiting middleware for Express and Fastify with semantic caching, token-bucket / sliding-window / fixed-window algorithms, and 3-tier storage (Redis + SQLite + Qdrant) with graceful in-memory fallback.",
   "keywords": [
